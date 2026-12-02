@@ -15,6 +15,8 @@ const GOOGLE_TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token";
 const GOOGLE_CALENDAR_EVENTS_ENDPOINT =
   "https://www.googleapis.com/calendar/v3/calendars/primary/events";
 const GOOGLE_REQUEST_TIMEOUT_MS = 10_000;
+const GOOGLE_MAX_RATE_LIMIT_RETRIES = 3;
+const GOOGLE_MAX_RETRY_DELAY_MS = 8_000;
 const GOOGLE_TOKEN_RESPONSE_MAX_BYTES = 64 * 1024;
 const GOOGLE_EVENTS_RESPONSE_MAX_BYTES = 8 * 1024 * 1024;
 const GOOGLE_TOKEN_MAX_LENGTH = 8_192;
@@ -68,7 +70,7 @@ const GOOGLE_CALENDAR_ERROR_MESSAGES: Record<GoogleCalendarErrorCode, string> = 
 };
 
 export class GoogleCalendarError extends Error {
-  constructor(readonly code: GoogleCalendarErrorCode) {
+  constructor(readonly code: GoogleCalendarErrorCode, readonly retryAfterMs?: number) {
     super(GOOGLE_CALENDAR_ERROR_MESSAGES[code]);
     this.name = "GoogleCalendarError";
   }
@@ -125,6 +127,7 @@ export async function fetchAllGoogleEvents(
   let totalItemCount = 0;
   let cumulativeResponseBytes = 0;
   let normalizedCharacters = 0;
+  let retryCount = 0;
   do {
     if (pageCount >= GOOGLE_MAX_PAGES) throw new GoogleCalendarError("invalid_response");
     pageCount += 1;
@@ -138,12 +141,26 @@ export async function fetchAllGoogleEvents(
     url.searchParams.set("fields", GOOGLE_EVENTS_FIELDS);
     if (pageToken) url.searchParams.set("pageToken", pageToken);
 
-    const page = await withGoogleResponse(url, {
-      headers: { authorization: `Bearer ${params.accessToken}` },
-    }, async (response) => {
-      if (!response.ok) throw await classifyCalendarEventsHttpError(response);
-      return readLimitedJsonWithByteLength(response, GOOGLE_EVENTS_RESPONSE_MAX_BYTES);
-    });
+    let page: { value: unknown; byteLength: number };
+    for (;;) {
+      try {
+        page = await withGoogleResponse(url, {
+          headers: { authorization: `Bearer ${params.accessToken}` },
+        }, async (response) => {
+          if (!response.ok) throw await classifyCalendarEventsHttpError(response);
+          return readLimitedJsonWithByteLength(response, GOOGLE_EVENTS_RESPONSE_MAX_BYTES);
+        });
+        break;
+      } catch (error) {
+        if (!(error instanceof GoogleCalendarError) || error.code !== "rate_limited"
+          || retryCount >= GOOGLE_MAX_RATE_LIMIT_RETRIES) throw error;
+        const backoffMs = 1_000 * 2 ** retryCount + Math.floor(Math.random() * 1_000);
+        const delayMs = Math.max(backoffMs, error.retryAfterMs ?? 0);
+        if (delayMs > GOOGLE_MAX_RETRY_DELAY_MS) throw error;
+        retryCount += 1;
+        await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
+      }
+    }
     cumulativeResponseBytes = addWithinBudget(
       cumulativeResponseBytes,
       page.byteLength,
@@ -254,11 +271,23 @@ function classifyHttpError(status: number): GoogleCalendarError {
 }
 
 async function classifyCalendarEventsHttpError(response: Response): Promise<GoogleCalendarError> {
+  if (response.status === 429) {
+    await response.body?.cancel().catch(() => undefined);
+    return new GoogleCalendarError("rate_limited", readRetryAfterMs(response));
+  }
   if (response.status !== 403) return classifyHttpError(response.status);
   const value = await tryReadLimitedJson(response, GOOGLE_TOKEN_RESPONSE_MAX_BYTES);
   return hasAllowlistedRateLimitReason(value)
-    ? new GoogleCalendarError("rate_limited")
+    ? new GoogleCalendarError("rate_limited", readRetryAfterMs(response))
     : new GoogleCalendarError("upstream_rejected");
+}
+
+function readRetryAfterMs(response: Response): number | undefined {
+  const value = response.headers.get("retry-after");
+  if (!value) return undefined;
+  if (/^\d+$/.test(value)) return Number(value) * 1_000;
+  const retryAt = Date.parse(value);
+  return Number.isFinite(retryAt) ? Math.max(0, retryAt - Date.now()) : undefined;
 }
 
 function hasAllowlistedRateLimitReason(value: unknown): boolean {

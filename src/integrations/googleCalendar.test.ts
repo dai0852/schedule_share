@@ -537,18 +537,24 @@ describe("fetchAllGoogleEvents", () => {
     [429, "rate_limited"],
     [503, "upstream_unavailable"],
   ])("events HTTP %iをraw bodyなしで分類する", async (status, code) => {
+    vi.useFakeTimers();
     const rawSecret = `calendar-body-${status}`;
-    vi.stubGlobal("fetch", vi.fn(async () => new Response(rawSecret, { status })));
+    const fetchMock = vi.fn(async () => new Response(rawSecret, { status }));
+    vi.stubGlobal("fetch", fetchMock);
 
-    const error = await fetchAllGoogleEvents(validFetchParams()).catch((caught: unknown) => caught);
+    const result = fetchAllGoogleEvents(validFetchParams()).catch((caught: unknown) => caught);
+    await vi.runAllTimersAsync();
+    const error = await result;
 
     expect(error).toMatchObject({ code });
     expect(String(error)).not.toContain(rawSecret);
+    expect(fetchMock).toHaveBeenCalledTimes(status === 429 ? 4 : 1);
   });
 
   it.each(["rateLimitExceeded", "userRateLimitExceeded", "quotaExceeded"])(
     "events HTTP 403のallowlist reason %sだけをrate_limitedに分類する",
     async (reason) => {
+      vi.useFakeTimers();
       const rawSecret = "provider-message-with-token=secret";
       vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({
         error: {
@@ -557,13 +563,80 @@ describe("fetchAllGoogleEvents", () => {
         },
       }), { status: 403 })));
 
-      const error = await fetchAllGoogleEvents(validFetchParams()).catch((caught: unknown) => caught);
+      const result = fetchAllGoogleEvents(validFetchParams()).catch((caught: unknown) => caught);
+      await vi.runAllTimersAsync();
+      const error = await result;
 
       expect(error).toMatchObject({ code: "rate_limited" });
       expect(String(error)).not.toContain(rawSecret);
       expect(JSON.stringify(error)).not.toContain(rawSecret);
     },
   );
+
+  it("利用上限に達したページを待機時間を伸ばしながら再取得する", async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(Response.json({ nextPageToken: "next", items: [validGoogleItem("first")] }))
+      .mockResolvedValueOnce(Response.json({ error: { errors: [{ reason: "userRateLimitExceeded" }] } }, { status: 403 }))
+      .mockResolvedValueOnce(new Response(null, { status: 429 }))
+      .mockResolvedValueOnce(Response.json({ items: [validGoogleItem("last")] }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const assertion = expect(fetchAllGoogleEvents(validFetchParams())).resolves.toMatchObject([
+      { sourceEventId: "first" }, { sourceEventId: "last" },
+    ]);
+    await vi.advanceTimersByTimeAsync(999);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    await vi.runAllTimersAsync();
+    await assertion;
+
+    expect(fetchMock.mock.calls.slice(1).map(([url]) => url.searchParams.get("pageToken")))
+      .toEqual(["next", "next", "next"]);
+  });
+
+  it("再試行回数の上限をページ間で共有し、部分取得の結果を返さない", async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.fn();
+    for (const page of [1, 2, 3]) {
+      fetchMock
+        .mockResolvedValueOnce(new Response(null, { status: 429 }))
+        .mockResolvedValueOnce(Response.json({
+          nextPageToken: `page-${page + 1}`,
+          items: [validGoogleItem(`event-${page}`)],
+        }));
+    }
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 429 }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const assertion = expect(fetchAllGoogleEvents(validFetchParams())).rejects.toMatchObject({ code: "rate_limited" });
+    await vi.runAllTimersAsync();
+    await assertion;
+
+    expect(fetchMock).toHaveBeenCalledTimes(7);
+  });
+
+  it("Retry-Afterを守り、待機上限を超える指示ではその場で再試行しない", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-02T00:00:00Z"));
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(null, { status: 429, headers: { "retry-after": "5" } }))
+      .mockResolvedValueOnce(new Response(null, {
+        status: 429,
+        headers: { "retry-after": new Date("2026-12-02T00:01:00Z").toUTCString() },
+      }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const assertion = expect(fetchAllGoogleEvents(validFetchParams())).rejects.toMatchObject({ code: "rate_limited" });
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    await assertion;
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
 
   it("events HTTP 403の非allowlist・不正・巨大bodyはupstream_rejectedのままにする", async () => {
     const rawSecret = "provider-message-with-token=secret";
@@ -585,6 +658,7 @@ describe("fetchAllGoogleEvents", () => {
       expect(error).toMatchObject({ code: "upstream_rejected" });
       expect(String(error)).not.toContain(rawSecret);
     }
+    expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
   it("events response bodyの読み込みも10秒でtimeoutしtimerを解放する", async () => {

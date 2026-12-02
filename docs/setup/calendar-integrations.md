@@ -772,6 +772,16 @@ Cloud Schedulerは失敗またはタイムアウト時にretry設定に従いま
 
 Cloud Schedulerの[監査ログ公式リファレンス](https://cloud.google.com/scheduler/docs/audit-logging)では、Get/ListはData Access、Create/Update/Pause/Resume/RunはAdmin Activityとして案内されています。誤ったIAM付与、job詳細出力の共有、スクリーンショット、端末ログ等でheader値が露出した可能性がある場合は、影響確認を待たず8章の順序で `SYNC_JOB_SECRET` をローテーションします。
 
+### 6-5. Google Calendar APIの利用枠を確認する
+
+2026年11月24日にGoogle Workspace APIの新しい利用ティアが一般提供されました。Google Calendar REST APIのStandard Tierの公表値は、プロジェクトあたり毎分10,000リクエスト、同一プロジェクトのユーザーあたり毎分600リクエストです。2027年4月1日から、上位の利用枠を持つ既存プロジェクトも、対象のティアや例外を設定しなければStandardの上限に移行します。[Google Calendar APIの利用枠](https://developers.google.com/workspace/calendar/api/guides/quotas)・[利用ティアと適用日](https://developers.google.com/workspace/guides/quota-usage-tiers)
+
+このアプリはGoogle Calendar REST APIによる定期同期を使います。2027年2月1日発効の外部AIエージェント向けMCP要件と、Standard TierのMCP向け日次5,000リクエスト枠は、この定期同期には適用されません。[Google Calendar APIリリースノート](https://developers.google.com/workspace/calendar/release-notes)・[Google Workspaceの利用ティア](https://developers.google.com/workspace/guides/quota-usage-tiers)
+
+1. `schedule-share-4ff0e` の Google Cloud Console → `Google Workspace` → `Dashboard` で、Calendar APIの直近30日間のプロジェクト別・ユーザー別の利用状況とスロットリング予測を確認します。同期1回のCalendar APIリクエスト数は、各Google接続の取得ページ数と再試行の合計です。手動同期や接続直後の同期も含めます。
+2. Standardの上限で運用できることを確認します。個人Googleアカウントを受け付けるこのプロジェクトは、同一Google Workspace組織内だけで使う場合の例外の対象外です。Standardを超える上限が必要な場合は、課金条件を確認し、組織の承認後にScaled Tierと利用枠の引き上げを申請します。[利用状況の確認手順](https://developers.google.com/workspace/guides/quota-usage-tiers#monitor-usage-estimate-costs-and-manage-tiers)
+3. 同期結果に `rate_limited` が続く場合は、利用枠と突発的なリクエスト増加を確認します。アプリはHTTP 429と利用上限を示すHTTP 403に対し、同じページを同期対象のメンバーごとに合計3回まで再試行します。待機時間は1・2・4秒にランダムな遅延を加えます。Googleの `Retry-After` がそれより長い場合は指定を優先し、8秒を超える場合はその同期での再試行を打ち切ります。全ページを取得できなかった場合は、前回の正常な同期データを維持します。[GoogleのAPIエラー対処](https://developers.google.com/workspace/calendar/api/guides/errors)
+
 ## 7. Firestore rulesと5つの複合インデックスを安全に反映する
 
 この節のコマンドは実際に本番Firestoreのrules/indexesを変更します。差分レビューと明示的な承認が終わるまで実行しません。Firebase CLIのrules deployはConsole上のrulesを上書きします。[Firebase CLI公式リファレンス](https://firebase.google.com/docs/cli)
@@ -903,6 +913,7 @@ firebase firestore:indexes --project schedule-share-4ff0e
 - 対象バックエンドID・リージョンを確定し、secret参照、grantaccess、Consoleの重複env、rollout後のversionを確認した。
 - `ALLOW_DEMO_AUTH=false`、`USE_FIRESTORE=true` である。
 - Cloud Schedulerは `*/5 * * * *`、`Asia/Tokyo`、POST、`x-sync-secret` である。
+- Google Calendar REST APIの利用実績をStandardの利用枠と照合し、2027年4月1日以降の運用方針を確認した。
 - Cloud SchedulerのfullView権限は最小化され、job詳細・header値を出力共有せず、Admin Activityと必要なData Access監査ログを確認できる。
 - Firestore rulesは直接クライアントアクセスを拒否し、必要な複合indexが5つReadyである。
 - 管理者、営業メンバー、他部署閲覧者の各アカウントで期待する画面と権限を確認した。
